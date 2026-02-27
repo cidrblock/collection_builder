@@ -349,11 +349,21 @@ def _generate_user_model(resource: ResourceSchema, service: str) -> str:
     lines = [
         f'"""User Model for {resource.name} ({service} service)."""',
         '',
+        'from __future__ import annotations',
+        '',
         'from dataclasses import dataclass, field',
+        'from typing import ClassVar',
         imports,
         '',
         '',
     ]
+
+    canonical_key = 'name'
+    if not any(f.name == 'name' for f in writable_fields):
+        for f in writable_fields:
+            if f.required and f.name != 'id':
+                canonical_key = f.name
+                break
 
     lines.append(f'@dataclass')
     lines.append(f'class User{resource.name}:')
@@ -365,15 +375,15 @@ def _generate_user_model(resource: ResourceSchema, service: str) -> str:
         lines.append(f'    """User Model for {resource.name} resource."""')
 
     lines.append('')
-    lines.append(f'    MODULE_NAME: str = "{resource.python_name}"')
-    lines.append(f'    SERVICE: str = "{service}"')
-    lines.append(f'    SCOPE_PARAM: str = "organization_id"')
-    lines.append(f'    CANONICAL_KEY: str = "name"')
-    lines.append(f'    SYSTEM_KEY: str = "id"')
-    lines.append(f'    SUPPORTS_DELETE: bool = True')
+    lines.append(f'    MODULE_NAME: ClassVar[str] = "{resource.python_name}"')
+    lines.append(f'    SERVICE: ClassVar[str] = "{service}"')
+    lines.append(f'    SCOPE_PARAM: ClassVar[str] = "organization_id"')
+    lines.append(f'    CANONICAL_KEY: ClassVar[str] = "{canonical_key}"')
+    lines.append(f'    SYSTEM_KEY: ClassVar[str] = "id"')
+    lines.append(f'    SUPPORTS_DELETE: ClassVar[bool] = True')
 
     valid_states = "{'merged', 'replaced', 'overridden', 'deleted', 'gathered'}"
-    lines.append(f'    VALID_STATES: frozenset = frozenset({valid_states})')
+    lines.append(f'    VALID_STATES: ClassVar[frozenset] = frozenset({valid_states})')
     lines.append('')
 
     required_writable = [f for f in writable_fields if f.required and f.name != 'id']
