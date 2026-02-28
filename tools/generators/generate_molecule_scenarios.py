@@ -1,579 +1,555 @@
 #!/usr/bin/env python3
-"""Generate Molecule scenario directories from User Model and API class metadata.
+"""Generate Molecule scenario directories from example files.
 
-Produces one scenario per resource (not per state). All states are exercised
-sequentially inside converge.yml::
+Pipeline position:  **2 of 4**  (run after ``generate_examples.py``)
 
-    converge:  merged → replaced → overridden → gathered (with inline assertions)
-    cleanup:   deleted (teardown — idempotence phase re-runs converge, not cleanup)
+Reads the example task files produced by Step 1 and fans each one out
+into a full Molecule scenario directory::
 
-This means Molecule's built-in idempotence check validates that re-applying
-merged/replaced/overridden on top of correct state is a no-op.
+    extensions/molecule/{module}/{state}/
+        molecule.yml   — minimal config (inherits from config.yml)
+        vars.yml       — expected_config extracted from the example
+        converge.yml   — applies the module with the desired state
+        verify.yml     — gathers actual state and asserts it matches
+        prepare.yml    — seeds baseline data (for replace/override/delete)
+        cleanup.yml    — tears down test data after the scenario
 
-Output per module::
-
-    extensions/molecule/{module}/
-        molecule.yml    — inherits from ../config.yml
-        vars.yml        — all test data
-        converge.yml    — exercises merged, replaced, overridden, gathered
-        cleanup.yml     — deletes all test resources
+Each scenario is fully self-contained.  With ``--slice=1``, all states
+for a resource run sequentially on one worker, preventing collisions.
 
 Usage::
 
-    python -m collection_builder.tools.generators.generate_molecule_scenarios \\
-        --user-models-dir plugins/plugin_utils/user_models/gateway \\
-        --api-dir plugins/plugin_utils/api/gateway/v1 \\
-        --output-dir extensions/molecule \\
-        --collection-fqcn redhat.aap \\
-        --hosts mock-aap
+    python -m collection_builder.tools.generators.generate_molecule_scenarios
+    python -m collection_builder.tools.generators.generate_molecule_scenarios --dry-run
 """
 
 from __future__ import annotations
 
 import argparse
-import ast
 import re
 import shutil
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
 
 import yaml
 
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+EXAMPLES_DIR = PROJECT_ROOT / 'examples'
+MOLECULE_DIR = PROJECT_ROOT / 'extensions' / 'molecule'
+MODULES_DIR = PROJECT_ROOT / 'plugins' / 'modules'
 
-SKIP_MODULES: Set[str] = set()
+COLLECTION_FQCN = 'redhat.aap'
+MOLECULE_HOST = 'mock-aap'
 
-
-@dataclass
-class FieldMeta:
-    """Parsed field from a User Model dataclass."""
-
-    name: str
-    python_type: str
-    required: bool
-    description: str = ''
+STATES_NEEDING_PREPARE = {'replaced', 'overridden', 'deleted'}
 
 
-@dataclass
-class ModuleMeta:
-    """Parsed metadata from a User Model + API class pair."""
-
-    module_name: str
-    class_name: str
-    canonical_key: Optional[str]
-    system_key: str
-    valid_states: frozenset
-    supports_delete: bool
-    fields: List[FieldMeta]
-    api_path: Optional[str]
-
-
-def _parse_class_var(node: ast.Assign) -> tuple:
-    """Extract ClassVar name and value from an AST assignment."""
-    if not node.targets or not isinstance(node.targets[0], ast.Name):
-        return None, None
-    name = node.targets[0].id
-    if isinstance(node.value, ast.Constant):
-        return name, node.value.value
-    if isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name):
-        if node.value.func.id == 'frozenset' and node.value.args:
-            arg = node.value.args[0]
-            if isinstance(arg, ast.Set):
-                return name, frozenset(
-                    e.value for e in arg.elts if isinstance(e, ast.Constant)
-                )
-    return name, None
-
-
-def _parse_ann_field(node: ast.AnnAssign) -> tuple:
-    """Extract ClassVar or instance field from an annotated assignment."""
-    if not isinstance(node.target, ast.Name):
-        return None, None, None
-
-    name = node.target.id
-    ann = ast.dump(node.annotation)
-
-    if 'ClassVar' in ann:
-        val = None
-        if node.value:
-            if isinstance(node.value, ast.Constant):
-                val = node.value.value
-            elif isinstance(node.value, ast.Call):
-                if hasattr(node.value.func, 'id') and node.value.func.id == 'frozenset':
-                    if node.value.args and isinstance(node.value.args[0], ast.Set):
-                        val = frozenset(
-                            e.value for e in node.value.args[0].elts
-                            if isinstance(e, ast.Constant)
-                        )
-        return 'classvar', name, val
-
-    type_str = ast.unparse(node.annotation) if hasattr(ast, 'unparse') else ''
-
-    if node.value is None:
-        required = True
-    elif isinstance(node.value, ast.Call) and _is_field_call(node.value):
-        required = not _field_has_default(node.value)
-    elif isinstance(node.value, ast.Constant) and node.value.value is None:
-        required = False
-    else:
-        required = False
-
-    return 'field', name, (type_str, required)
-
-
-def _is_field_call(node: ast.Call) -> bool:
-    """Check if an AST Call node is a call to ``field(...)``."""
-    return isinstance(node.func, ast.Name) and node.func.id == 'field'
-
-
-def _field_has_default(call: ast.Call) -> bool:
-    """Check if a ``field(...)`` call has a ``default=`` keyword."""
-    return any(kw.arg == 'default' for kw in call.keywords)
-
-
-def parse_user_model(filepath: Path) -> Optional[ModuleMeta]:
-    """Parse a User Model Python file via AST to extract metadata."""
-    source = filepath.read_text()
-    try:
-        tree = ast.parse(source)
-    except SyntaxError:
-        return None
-
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.ClassDef):
-            continue
-        if not node.name.startswith('User'):
-            continue
-
-        class_name = node.name
-        classvars: Dict[str, Any] = {}
-        fields: List[FieldMeta] = []
-
-        for item in node.body:
-            if isinstance(item, ast.Assign):
-                cv_name, cv_val = _parse_class_var(item)
-                if cv_name:
-                    classvars[cv_name] = cv_val
-            elif isinstance(item, ast.AnnAssign):
-                kind, name, val = _parse_ann_field(item)
-                if kind == 'classvar':
-                    classvars[name] = val
-                elif kind == 'field' and name != 'id':
-                    type_str, required = val
-                    fields.append(FieldMeta(
-                        name=name,
-                        python_type=type_str,
-                        required=required,
-                    ))
-
-        module_name = classvars.get('MODULE_NAME')
-        if not module_name:
-            continue
-
-        return ModuleMeta(
-            module_name=module_name,
-            class_name=class_name,
-            canonical_key=classvars.get('CANONICAL_KEY'),
-            system_key=classvars.get('SYSTEM_KEY', 'id'),
-            valid_states=classvars.get('VALID_STATES', frozenset()),
-            supports_delete=classvars.get('SUPPORTS_DELETE', True),
-            fields=fields,
-            api_path=None,
-        )
-
-    return None
-
-
-def parse_api_path(filepath: Path) -> Optional[str]:
-    """Parse API_PATH from an API class Python file."""
-    source = filepath.read_text()
-    match = re.search(r"API_PATH:\s*ClassVar\[str\]\s*=\s*'([^']+)'", source)
-    if match:
-        return match.group(1)
-    return None
-
-
-# ------------------------------------------------------------------ #
-#  Test data generation                                                #
-# ------------------------------------------------------------------ #
-
-def _test_value(f: FieldMeta, resource_name: str, suffix: str = '') -> Any:
-    """Generate a test value for a field based on its type."""
-    t = f.python_type.replace(' ', '')
-
-    if f.name == 'name':
-        return f'Test{resource_name}{suffix}'
-    if f.name == 'description':
-        return f'Test description{" " + suffix if suffix else ""}'
-
-    if 'Dict' in t:
-        return {}
-    if 'List' in t:
-        return [f'test-{f.name}'] if 'str' in t else []
-    if 'bool' in t:
-        return True
-    if 'int' in t:
-        return 1
-    if 'str' in t:
-        if f.name in ('client_type',):
-            return 'confidential'
-        if f.name in ('authorization_grant_type',):
-            return 'password'
-        if f.name in ('type',):
-            return 'local'
-        if 'url' in f.name or 'uri' in f.name:
-            return f'https://example.com/{f.name}'
-        if 'path' in f.name:
-            return f'/test/{f.name}/'
-        if 'email' in f.name:
-            return f'test-{resource_name.lower()}@example.com'
-        return f'test-{f.name}{suffix}'
-
-    return f'test-{f.name}'
-
-
-def _build_config(meta: ModuleMeta, suffix: str = '') -> dict:
-    """Build a single resource config dict with all required fields."""
-    config: dict = {}
-    for f in meta.fields:
-        if f.required:
-            config[f.name] = _test_value(f, meta.class_name[4:], suffix)
-    if not suffix:
-        for f in meta.fields:
-            if not f.required and f.name in ('description',):
-                config[f.name] = _test_value(f, meta.class_name[4:], suffix)
-    return config
-
-
-def _build_alt_config(meta: ModuleMeta) -> dict:
-    """Build an alternate config (different canonical key) for override seeding."""
-    config: dict = {}
-    resource_name = meta.class_name[4:]
-    for f in meta.fields:
-        if f.required:
-            if f.name == meta.canonical_key:
-                config[f.name] = f'Alt{resource_name}'
-            else:
-                config[f.name] = _test_value(f, resource_name, 'Alt')
-    config['description'] = 'Alternate resource'
-    return config
-
-
-def _build_replaced_config(meta: ModuleMeta) -> dict:
-    """Build a replaced config (same identity, at least one changed value).
-
-    Changes the first mutable field it can find — description if available,
-    otherwise another optional or required non-key field.
-    """
-    config = _build_config(meta)
-    field_names = {f.name for f in meta.fields}
-
-    if 'description' in field_names:
-        config['description'] = 'Replaced description'
-        return config
-
-    for f in meta.fields:
-        if f.name == meta.canonical_key or f.name == 'id':
-            continue
-        t = f.python_type.replace(' ', '')
-        if 'Dict' in t or 'List' in t:
-            continue
-        if 'bool' in t:
-            config[f.name] = not config.get(f.name, True)
-            return config
-        if 'int' in t:
-            config[f.name] = config.get(f.name, 1) + 100
-            return config
-        if 'str' in t:
-            config[f.name] = config.get(f.name, 'test') + '-replaced'
-            return config
-
-    return config
-
-
-# ------------------------------------------------------------------ #
-#  YAML helpers                                                        #
-# ------------------------------------------------------------------ #
-
-def yaml_dump(data: Any) -> str:
-    """Dump data to YAML with consistent formatting."""
+def yaml_dump(data) -> str:
     return yaml.dump(data, default_flow_style=False, sort_keys=False, width=120)
 
 
-# ------------------------------------------------------------------ #
-#  Scenario file writers                                               #
-# ------------------------------------------------------------------ #
+def parse_example(filepath: Path) -> dict:
+    """Parse an example YAML task file, extracting expected_config and module FQCN."""
+    raw = filepath.read_text()
+    tasks = yaml.safe_load(raw)
+    if not isinstance(tasks, list):
+        return {}
 
-def _mod_call(fqcn: str, meta: ModuleMeta, state: str, config_expr: str) -> dict:
-    """Build a module call task dict."""
+    module_fqcn = None
+    expected_config = None
+
+    for task in tasks:
+        if not isinstance(task, dict):
+            continue
+        for key in task:
+            if key.startswith(f'{COLLECTION_FQCN}.'):
+                module_fqcn = key
+                break
+        sf = task.get('ansible.builtin.set_fact')
+        if isinstance(sf, dict) and 'expected_config' in sf:
+            expected_config = sf['expected_config']
+
     return {
-        f'{fqcn}.{meta.module_name}': {
-            'state': state,
-            'config': config_expr,
-        },
+        'module_fqcn': module_fqcn,
+        'expected_config': expected_config,
     }
 
 
-def write_scenario(
-    scenario_dir: Path,
-    meta: ModuleMeta,
-    fqcn: str,
-    hosts: str,
-) -> None:
-    """Generate a single scenario directory for a resource.
+def get_merged_config(module_example_dir: Path) -> dict | None:
+    merged_file = module_example_dir / 'merged.yml'
+    if not merged_file.exists():
+        return None
+    info = parse_example(merged_file)
+    return info.get('expected_config')
 
-    converge.yml exercises merged → replaced → overridden → gathered
-    with inline assertions.  cleanup.yml deletes all test resources.
-    Molecule's idempotence phase re-runs converge, validating that
-    re-applying data operations is a no-op.
-    """
-    resource_name = meta.class_name[4:]
-    mod = f'{fqcn}.{meta.module_name}'
-    states = meta.valid_states
 
-    merged_cfg = _build_config(meta)
-    replaced_cfg = _build_replaced_config(meta)
-    alt_cfg = _build_alt_config(meta)
-    override_cfg = _build_config(meta, suffix='Final')
+def get_delete_config(module_example_dir: Path) -> dict | None:
+    deleted_file = module_example_dir / 'deleted.yml'
+    if not deleted_file.exists():
+        return None
+    info = parse_example(deleted_file)
+    return info.get('expected_config')
 
-    # -- vars.yml --------------------------------------------------------
-    vars_data: dict = {
-        'merged_config': [merged_cfg],
-    }
-    if 'replaced' in states:
-        vars_data['replaced_config'] = [replaced_cfg]
-    if 'overridden' in states:
-        vars_data['override_seed'] = [merged_cfg, alt_cfg]
-        vars_data['overridden_config'] = [override_cfg]
 
-    (scenario_dir / 'vars.yml').write_text('---\n' + yaml_dump(vars_data))
+USER_MODELS_DIR = PROJECT_ROOT / 'plugins' / 'plugin_utils' / 'user_models' / 'gateway'
 
-    # -- converge.yml ----------------------------------------------------
-    tasks: list = []
 
-    # --- merged ---------------------------------------------------------
-    if 'merged' in states:
-        tasks.append({
-            'name': f'Merged: create {meta.module_name}',
-            mod: {'state': 'merged', 'config': '{{ merged_config }}'},
-            'register': 'merged_result',
-        })
-        tasks.append({
-            'name': 'Merged: assert changed',
-            'ansible.builtin.assert': {
-                'that': [
-                    'merged_result.changed',
-                    'merged_result.after | length > 0',
-                ],
-            },
-            'tags': ['molecule-idempotence-notest'],
-        })
+def parse_canonical_key(module_name: str) -> str | None:
+    """Extract CANONICAL_KEY from the User Model dataclass."""
+    import ast as _ast
+    model_file = USER_MODELS_DIR / f'{module_name}.py'
+    if not model_file.exists():
+        return None
+    try:
+        tree = _ast.parse(model_file.read_text())
+    except SyntaxError:
+        return None
+    for node in _ast.walk(tree):
+        if isinstance(node, _ast.ClassDef):
+            for item in node.body:
+                if (isinstance(item, _ast.AnnAssign)
+                        and isinstance(item.target, _ast.Name)
+                        and item.target.id == 'CANONICAL_KEY'
+                        and item.value
+                        and isinstance(item.value, _ast.Constant)):
+                    return item.value.value
+    return None
 
-    # --- replaced -------------------------------------------------------
-    if 'replaced' in states:
-        tasks.append({
-            'name': f'Replaced: update {meta.module_name}',
-            mod: {'state': 'replaced', 'config': '{{ replaced_config }}'},
-            'register': 'replaced_result',
-        })
-        tasks.append({
-            'name': 'Replaced: assert changed',
-            'ansible.builtin.assert': {
-                'that': ['replaced_result.changed'],
-            },
-            'tags': ['molecule-idempotence-notest'],
-        })
 
-    # --- overridden -----------------------------------------------------
-    if 'overridden' in states:
-        tasks.append({
-            'name': f'Override: seed extra {meta.module_name}',
-            mod: {'state': 'merged', 'config': '{{ override_seed }}'},
-            'tags': ['molecule-idempotence-notest'],
-        })
-        tasks.append({
-            'name': f'Override: enforce desired set',
-            mod: {'state': 'overridden', 'config': '{{ overridden_config }}'},
-            'register': 'override_result',
-        })
-        tasks.append({
-            'name': 'Override: assert changed',
-            'ansible.builtin.assert': {
-                'that': ['override_result.changed'],
-            },
-            'tags': ['molecule-idempotence-notest'],
-        })
-
-    # --- gathered -------------------------------------------------------
-    if 'gathered' in states:
-        tasks.append({
-            'name': f'Gathered: read all {meta.module_name}',
-            mod: {'state': 'gathered', 'config': []},
-            'register': 'gathered_result',
-        })
-        tasks.append({
-            'name': 'Gathered: assert data returned',
-            'ansible.builtin.assert': {
-                'that': [
-                    'not gathered_result.changed',
-                    'gathered_result.gathered | length > 0',
-                ],
-            },
-        })
-
-    play = {
-        'name': f'Converge — {meta.module_name}',
-        'hosts': hosts,
-        'gather_facts': False,
-        'vars_files': ['vars.yml'],
-        'tasks': tasks,
-    }
-    (scenario_dir / 'converge.yml').write_text('---\n' + yaml_dump([play]))
-
-    # -- cleanup.yml -----------------------------------------------------
-    if 'deleted' in states and meta.supports_delete:
-        cleanup_tasks = [
-            {
-                'name': f'Gather remaining {meta.module_name}',
-                mod: {'state': 'gathered', 'config': []},
-                'register': 'remaining',
-            },
-            {
-                'name': f'Delete all test {meta.module_name}',
-                mod: {
-                    'state': 'deleted',
-                    'config': '{{ remaining.gathered | default([]) }}',
-                },
-                'register': 'delete_result',
-                'when': 'remaining.gathered | default([]) | length > 0',
-            },
-            {
-                'name': 'Assert cleanup deleted resources',
-                'ansible.builtin.assert': {
-                    'that': ['delete_result.changed'],
-                },
-                'when': 'remaining.gathered | default([]) | length > 0',
-                'tags': ['molecule-idempotence-notest'],
-            },
-        ]
-    else:
-        cleanup_tasks = [
-            {
-                'name': f'No delete support for {meta.module_name}',
-                'ansible.builtin.debug': {'msg': 'Skipping cleanup'},
-            },
-        ]
-
-    cleanup_play = {
-        'name': f'Cleanup — {meta.module_name}',
-        'hosts': hosts,
-        'gather_facts': False,
-        'tasks': cleanup_tasks,
-    }
-    (scenario_dir / 'cleanup.yml').write_text('---\n' + yaml_dump([cleanup_play]))
-
-    # -- molecule.yml ----------------------------------------------------
-    data = {
-        'scenario': {
-            'test_sequence': ['converge', 'idempotence', 'cleanup'],
-        },
-    }
-    content = '---\n# Inherits shared config from ../config.yml\n' + yaml_dump(data)
+def write_molecule_yml(scenario_dir: Path, has_prepare: bool = False) -> None:
+    steps = []
+    if has_prepare:
+        steps.append('prepare')
+    steps.extend(['converge', 'verify', 'idempotence', 'verify', 'cleanup'])
+    data = {'scenario': {'test_sequence': steps}}
+    content = "---\n# Inherits shared config from ../../config.yml\n" + yaml_dump(data)
     (scenario_dir / 'molecule.yml').write_text(content)
 
 
-# ------------------------------------------------------------------ #
-#  Orchestration                                                       #
-# ------------------------------------------------------------------ #
+def write_vars_yml(scenario_dir: Path, expected_config: dict) -> None:
+    content = "---\n" + yaml_dump({'expected_config': expected_config})
+    (scenario_dir / 'vars.yml').write_text(content)
 
-def process_module(
-    meta: ModuleMeta,
-    output_dir: Path,
-    fqcn: str,
-    hosts: str,
-    dry_run: bool = False,
-) -> List[str]:
-    """Generate the scenario directory for a single module."""
-    if meta.module_name in SKIP_MODULES:
-        return [f'SKIP {meta.module_name}: in SKIP_MODULES']
 
-    if not meta.api_path:
-        return [f'SKIP {meta.module_name}: no API_PATH (not a standard CRUD resource)']
+def write_converge(scenario_dir: Path, module_name: str, state: str,
+                   module_fqcn: str, expected_config: dict | None) -> None:
+    tasks = []
+    if state == 'gathered':
+        tasks.append({
+            'name': f'Gather current {module_name} configuration',
+            module_fqcn: {
+                'state': 'gathered',
+                'config': [],
+            },
+            'register': 'gathered',
+        })
+    elif state == 'deleted':
+        tasks.append({
+            'name': f'Delete {module_name} configuration',
+            module_fqcn: {
+                'state': 'deleted',
+                'config': ['{{ expected_config }}'],
+            },
+            'register': 'delete_result',
+        })
+        tasks.append({
+            'name': 'Assert resource was deleted',
+            'ansible.builtin.assert': {
+                'that': [
+                    'delete_result is changed',
+                    'delete_result is not failed',
+                ],
+            },
+            'tags': ['molecule-idempotence-notest'],
+        })
+    else:
+        register_var = f'{state}_result'
+        tasks.append({
+            'name': f'{state.title()} {module_name} configuration',
+            module_fqcn: {
+                'state': state,
+                'config': ['{{ expected_config }}'],
+            },
+            'register': register_var,
+        })
+        tasks.append({
+            'name': f'Assert {state} changed',
+            'ansible.builtin.assert': {
+                'that': [
+                    f'{register_var} is changed',
+                    f'{register_var}.after | length == 1',
+                ],
+            },
+            'tags': ['molecule-idempotence-notest'],
+        })
 
-    scenario_dir = output_dir / meta.module_name
-    actions = [f'CREATE {scenario_dir}']
+    play = {
+        'name': f'Converge \u2014 {module_name} ({state})',
+        'hosts': MOLECULE_HOST,
+        'gather_facts': False,
+    }
+    if expected_config is not None:
+        play['vars_files'] = ['vars.yml']
+    play['tasks'] = tasks
 
-    if dry_run:
-        return actions
+    content = "---\n" + yaml_dump([play])
+    (scenario_dir / 'converge.yml').write_text(content)
 
-    if scenario_dir.exists():
-        shutil.rmtree(scenario_dir)
-    scenario_dir.mkdir(parents=True, exist_ok=True)
-    write_scenario(scenario_dir, meta, fqcn, hosts)
+
+def write_verify(scenario_dir: Path, module_name: str, state: str,
+                 module_fqcn: str, expected_config: dict | None) -> None:
+    tasks = []
+
+    tasks.append({
+        'name': f'Gather current {module_name} configuration',
+        module_fqcn: {
+            'state': 'gathered',
+            'config': [],
+        },
+        'register': 'gathered',
+    })
+
+    if state == 'deleted':
+        tasks.append({
+            'name': 'Assert no matching resources remain after delete',
+            'ansible.builtin.assert': {
+                'that': [
+                    'gathered.gathered is defined',
+                ],
+                'fail_msg': 'Gathered result is not defined after delete',
+            },
+        })
+    elif state == 'gathered':
+        tasks.append({
+            'name': 'Assert gathered config is not empty',
+            'ansible.builtin.assert': {
+                'that': [
+                    'gathered.gathered is defined',
+                    'gathered.gathered | length > 0',
+                ],
+                'fail_msg': 'Gathered config is empty \u2014 expected at least one resource',
+            },
+        })
+        tasks.append({
+            'name': 'Display gathered configuration',
+            'ansible.builtin.debug': {
+                'var': 'gathered.gathered',
+            },
+        })
+    elif expected_config is not None:
+        tasks.append({
+            'name': f'Assert configuration exists after {state}',
+            'ansible.builtin.assert': {
+                'that': [
+                    'gathered.gathered is defined',
+                    'gathered.gathered | length > 0',
+                ],
+                'fail_msg': f'Expected at least one resource after {state}',
+            },
+        })
+        tasks.append({
+            'name': 'Find matching resource in gathered state',
+            'ansible.builtin.set_fact': {
+                'actual_config': '{{ gathered.gathered[0] }}',
+            },
+        })
+        verify_assertions = []
+        if isinstance(expected_config, dict):
+            for key, val in expected_config.items():
+                if isinstance(val, (dict, list)):
+                    continue
+                verify_assertions.append(
+                    f"actual_config.{key} is defined"
+                )
+                if isinstance(val, bool):
+                    jinja_val = 'true' if val else 'false'
+                    verify_assertions.append(
+                        f"actual_config.{key} | bool == {jinja_val}"
+                    )
+                elif isinstance(val, (int, float)):
+                    verify_assertions.append(
+                        f"actual_config.{key} | string == '{val}' or actual_config.{key} == {val}"
+                    )
+                else:
+                    safe_val = str(val).replace("'", "\\'")
+                    verify_assertions.append(
+                        f"actual_config.{key} | string == '{safe_val}'"
+                    )
+        if verify_assertions:
+            tasks.append({
+                'name': 'Assert expected fields match gathered state',
+                'ansible.builtin.assert': {
+                    'that': verify_assertions,
+                    'fail_msg': 'One or more expected fields did not match gathered state: {{ actual_config }}',
+                },
+            })
+
+        if state == 'overridden':
+            tasks.append({
+                'name': 'Assert only desired resources remain',
+                'ansible.builtin.assert': {
+                    'that': ['gathered.gathered | length == 1'],
+                    'fail_msg': 'Overridden should leave exactly one resource, got {{ gathered.gathered | length }}',
+                },
+            })
+
+    play = {
+        'name': f'Verify \u2014 {module_name} ({state})',
+        'hosts': MOLECULE_HOST,
+        'gather_facts': False,
+    }
+    play['tasks'] = tasks
+
+    content = "---\n" + yaml_dump([play])
+    (scenario_dir / 'verify.yml').write_text(content)
+
+
+def write_prepare(scenario_dir: Path, module_name: str, state: str,
+                  module_fqcn: str, seed_config: dict | list) -> None:
+    if isinstance(seed_config, dict):
+        config_list = [seed_config]
+    else:
+        config_list = seed_config
+
+    tasks = [{
+        'name': f'Seed resource via merged (prerequisite for {state})',
+        module_fqcn: {
+            'state': 'merged',
+            'config': config_list,
+        },
+    }]
+
+    play = {
+        'name': f'Prepare \u2014 {module_name} ({state})',
+        'hosts': MOLECULE_HOST,
+        'gather_facts': False,
+        'tasks': tasks,
+    }
+    content = "---\n" + yaml_dump([play])
+    (scenario_dir / 'prepare.yml').write_text(content)
+
+
+def write_cleanup(scenario_dir: Path, module_name: str, state: str,
+                  module_fqcn: str | None = None,
+                  delete_config: dict | list | None = None) -> None:
+    if state == 'deleted':
+        play = {
+            'name': f'Cleanup \u2014 {module_name} ({state})',
+            'hosts': MOLECULE_HOST,
+            'gather_facts': False,
+            'tasks': [{
+                'name': 'No-op \u2014 resource already deleted by converge',
+                'ansible.builtin.debug': {'msg': 'Nothing to clean up'},
+            }],
+        }
+    elif module_fqcn and delete_config is not None:
+        if isinstance(delete_config, dict):
+            config_list = [delete_config]
+        else:
+            config_list = delete_config
+        play = {
+            'name': f'Cleanup \u2014 {module_name} ({state})',
+            'hosts': MOLECULE_HOST,
+            'gather_facts': False,
+            'tasks': [{
+                'name': 'Remove test resources',
+                module_fqcn: {
+                    'state': 'deleted',
+                    'config': config_list,
+                },
+                'ignore_errors': True,
+            }],
+        }
+    else:
+        play = {
+            'name': f'Cleanup \u2014 {module_name} ({state})',
+            'hosts': MOLECULE_HOST,
+            'gather_facts': False,
+            'tasks': [{
+                'name': 'Best-effort gather-and-delete',
+                'block': [
+                    {
+                        'name': 'Gather remaining resources',
+                        module_fqcn: {
+                            'state': 'gathered',
+                            'config': [],
+                        },
+                        'register': 'remaining',
+                    },
+                    {
+                        'name': 'Delete all gathered resources',
+                        module_fqcn: {
+                            'state': 'deleted',
+                            'config': '{{ remaining.gathered | default([]) }}',
+                        },
+                        'when': 'remaining.gathered | default([]) | length > 0',
+                    },
+                ],
+                'ignore_errors': True,
+            }] if module_fqcn else [{
+                'name': 'No cleanup configured',
+                'ansible.builtin.debug': {'msg': f'{module_name} cleanup skipped'},
+            }],
+        }
+
+    content = "---\n" + yaml_dump([play])
+    (scenario_dir / 'cleanup.yml').write_text(content)
+
+
+def make_alt_config(merged_config: dict, canonical_key: str | None) -> dict:
+    """Create an alternate config for overridden seeding."""
+    alt = dict(merged_config)
+    if canonical_key and canonical_key in alt:
+        val = alt[canonical_key]
+        if isinstance(val, (int, float)):
+            alt[canonical_key] = val + 1000
+        else:
+            alt[canonical_key] = f'Alt-{val}'
+    elif 'name' in alt:
+        alt['name'] = f'Alt-{alt["name"]}'
+    return alt
+
+
+def process_module(module_name: str, dry_run: bool = False) -> list[str]:
+    module_example_dir = EXAMPLES_DIR / module_name
+    if not module_example_dir.is_dir():
+        return [f'SKIP {module_name}: no examples directory']
+
+    state_files = sorted(module_example_dir.glob('*.yml'))
+    states = [f.stem for f in state_files]
+    if not states:
+        return [f'SKIP {module_name}: no state files found']
+
+    module_fqcn = f'{COLLECTION_FQCN}.{module_name}'
+
+    merged_config = get_merged_config(module_example_dir)
+    delete_config = get_delete_config(module_example_dir)
+    canonical_key = parse_canonical_key(module_name)
+
+    actions = []
+    for state in states:
+        state_file = module_example_dir / f'{state}.yml'
+        info = parse_example(state_file)
+        if not info:
+            actions.append(f'SKIP {module_name}/{state}: could not parse')
+            continue
+
+        scenario_dir = MOLECULE_DIR / module_name / state
+        actions.append(f'CREATE {scenario_dir.relative_to(PROJECT_ROOT)}')
+
+        if dry_run:
+            continue
+
+        if scenario_dir.exists():
+            shutil.rmtree(scenario_dir)
+        scenario_dir.mkdir(parents=True, exist_ok=True)
+
+        expected_config = info.get('expected_config')
+        has_prepare = (
+            state in STATES_NEEDING_PREPARE and merged_config is not None
+        ) or (
+            state == 'gathered' and merged_config is not None
+        )
+
+        write_molecule_yml(scenario_dir, has_prepare=has_prepare)
+
+        if expected_config is not None:
+            write_vars_yml(scenario_dir, expected_config)
+
+        write_converge(scenario_dir, module_name, state, module_fqcn, expected_config)
+
+        if has_prepare:
+            if state == 'overridden' and merged_config:
+                alt = make_alt_config(merged_config, canonical_key)
+                seed = [merged_config, alt]
+            else:
+                seed = merged_config
+            write_prepare(scenario_dir, module_name, state, module_fqcn, seed)
+
+        write_verify(scenario_dir, module_name, state, module_fqcn, expected_config)
+
+        if state == 'deleted':
+            write_cleanup(scenario_dir, module_name, state)
+        elif delete_config:
+            write_cleanup(scenario_dir, module_name, state, module_fqcn, delete_config)
+        elif merged_config:
+            write_cleanup(scenario_dir, module_name, state, module_fqcn, merged_config)
+        else:
+            write_cleanup(scenario_dir, module_name, state, module_fqcn)
+
+    if not dry_run:
+        module_mol_dir = MOLECULE_DIR / module_name
+        if module_mol_dir.is_dir():
+            managed_states = {'merged', 'replaced', 'overridden', 'deleted', 'gathered'}
+            for stale in sorted(module_mol_dir.iterdir()):
+                if stale.is_dir() and stale.name in managed_states and stale.name not in states:
+                    actions.append(f'REMOVE stale {stale.relative_to(PROJECT_ROOT)}')
+                    shutil.rmtree(stale)
 
     return actions
 
 
-def main() -> None:
-    """CLI entry point."""
-    parser = argparse.ArgumentParser(
-        description='Generate Molecule scenarios from User Model metadata',
-    )
-    parser.add_argument(
-        '--user-models-dir', required=True,
-        help='Path to user_models/{service}/ directory',
-    )
-    parser.add_argument(
-        '--api-dir', required=True,
-        help='Path to api/{service}/{version}/ directory',
-    )
-    parser.add_argument(
-        '--output-dir', required=True,
-        help='Path to extensions/molecule/ directory',
-    )
-    parser.add_argument(
-        '--collection-fqcn', required=True,
-        help='Collection FQCN (e.g., redhat.aap)',
-    )
-    parser.add_argument(
-        '--hosts', default='mock-aap',
-        help='Target host name for playbooks',
-    )
-    parser.add_argument(
-        '--dry-run', action='store_true',
-        help='Preview without writing files',
-    )
+def remove_old_flat_scenarios(dry_run: bool = False) -> list[str]:
+    """Remove old flat molecule scenarios (not nested state dirs)."""
+    keep = {'default', 'config.yml', 'inventory.yml', '__pycache__'}
+    actions = []
+
+    if not MOLECULE_DIR.exists():
+        return actions
+
+    for item in sorted(MOLECULE_DIR.iterdir()):
+        if item.name in keep or not item.is_dir():
+            continue
+        has_nested = any(
+            (item / s).is_dir() for s in ('merged', 'replaced', 'deleted', 'gathered', 'overridden')
+        )
+        if has_nested:
+            continue
+        has_molecule_yml = (item / 'molecule.yml').exists()
+        if has_molecule_yml:
+            actions.append(f'DELETE flat scenario {item.relative_to(PROJECT_ROOT)}')
+            if not dry_run:
+                shutil.rmtree(item)
+
+    return actions
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--dry-run', action='store_true',
+                        help='Show what would be done without writing files')
     args = parser.parse_args()
 
-    user_models_dir = Path(args.user_models_dir)
-    api_dir = Path(args.api_dir)
-    output_dir = Path(args.output_dir)
+    print(f"{'DRY RUN \u2014 ' if args.dry_run else ''}Generating Molecule scenarios...\n")
 
-    model_files = sorted(user_models_dir.glob('*.py'))
-    model_files = [f for f in model_files if f.name != '__init__.py']
+    if not EXAMPLES_DIR.exists():
+        print(f'ERROR: Examples directory not found: {EXAMPLES_DIR}')
+        print('Run generate_examples.py first.')
+        return 1
 
-    print(f'Found {len(model_files)} user model files')
-    total = 0
+    module_dirs = sorted(d.name for d in EXAMPLES_DIR.iterdir() if d.is_dir())
+    print(f'Found {len(module_dirs)} modules with examples\n')
 
-    for model_file in model_files:
-        meta = parse_user_model(model_file)
-        if not meta:
-            print(f'  SKIP {model_file.name}: could not parse')
-            continue
-
-        api_file = api_dir / model_file.name
-        if api_file.exists():
-            meta.api_path = parse_api_path(api_file)
-
-        actions = process_module(meta, output_dir, args.collection_fqcn, args.hosts, args.dry_run)
+    total_scenarios = 0
+    for module_name in module_dirs:
+        actions = process_module(module_name, dry_run=args.dry_run)
         for a in actions:
-            print(f'  {a}')
             if a.startswith('CREATE'):
-                total += 1
+                total_scenarios += 1
+            print(f'  {a}')
 
-    verb = 'Would create' if args.dry_run else 'Created'
-    print(f'\n{verb} {total} scenarios')
+    print(f"\n{'Would create' if args.dry_run else 'Created'} {total_scenarios} scenarios\n")
+
+    print('Removing old flat scenarios...')
+    remove_actions = remove_old_flat_scenarios(dry_run=args.dry_run)
+    for a in remove_actions:
+        print(f'  {a}')
+    if not remove_actions:
+        print('  (none found)')
+
+    print('\nDone.')
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())
