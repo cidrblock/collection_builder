@@ -99,6 +99,7 @@ class ResourceSchema:
         has_patched: Whether a Patched* variant exists.
         has_update: Whether an *Update variant exists.
         crud_paths: Dict of HTTP method to API path.
+        list_path: The collection endpoint path (e.g., '/organizations/').
     """
 
     name: str
@@ -108,6 +109,7 @@ class ResourceSchema:
     has_patched: bool = False
     has_update: bool = False
     crud_paths: Dict[str, str] = field(default_factory=dict)
+    list_path: Optional[str] = None
 
 
 def load_spec(spec_path: str) -> Dict[str, Any]:
@@ -154,6 +156,24 @@ def _to_snake_case(name: str) -> str:
     s1 = re.sub(r'(.)([A-Z][a-z]+)', r'\1_\2', name)
     s2 = re.sub(r'([a-z0-9])([A-Z])', r'\1_\2', s1)
     return s2.lower()
+
+
+def _sanitize_description(desc: str) -> str:
+    """Sanitize a description for use inside a Python string literal.
+
+    Collapses multiline text to a single line and escapes quotes.
+
+    Args:
+        desc: Raw description string.
+
+    Returns:
+        Single-line, quote-escaped string.
+    """
+    desc = desc.replace('\\', '\\\\').replace('"', '\\"')
+    desc = ' '.join(desc.split())
+    if len(desc) > 200:
+        desc = desc[:197] + '...'
+    return desc
 
 
 def _python_type_from_schema(
@@ -301,6 +321,8 @@ def _find_crud_paths(
 ) -> None:
     """Find CRUD paths that reference this schema.
 
+    Also identifies the list endpoint (collection URL without {id}).
+
     Args:
         resource: ResourceSchema to populate with paths.
         paths: OpenAPI paths dict.
@@ -310,6 +332,8 @@ def _find_crud_paths(
     patched_ref = f'#/components/schemas/Patched{schema_name}'
     update_ref = f'#/components/schemas/{schema_name}Update'
     patched_update_ref = f'#/components/schemas/Patched{schema_name}Update'
+
+    candidate_list_paths: List[str] = []
 
     for path, path_item in paths.items():
         for method in ('get', 'post', 'put', 'patch', 'delete'):
@@ -324,6 +348,13 @@ def _find_crud_paths(
                     or patched_update_ref in op_str):
                 if method not in resource.crud_paths:
                     resource.crud_paths[method] = path
+                if method == 'post' and '{' not in path:
+                    candidate_list_paths.insert(0, path)
+                elif method == 'get' and '{' not in path:
+                    candidate_list_paths.append(path)
+
+    if candidate_list_paths:
+        resource.list_path = candidate_list_paths[0]
 
 
 def _generate_user_model(resource: ResourceSchema, service: str) -> str:
@@ -358,10 +389,14 @@ def _generate_user_model(resource: ResourceSchema, service: str) -> str:
         '',
     ]
 
-    canonical_key = 'name'
-    if not any(f.name == 'name' for f in writable_fields):
+    canonical_key = None
+    if any(f.name == 'name' for f in writable_fields):
+        canonical_key = 'name'
+    else:
         for f in writable_fields:
-            if f.required and f.name != 'id':
+            if f.required and f.name != 'id' and f.name not in (
+                'type', 'configuration',
+            ):
                 canonical_key = f.name
                 break
 
@@ -378,7 +413,10 @@ def _generate_user_model(resource: ResourceSchema, service: str) -> str:
     lines.append(f'    MODULE_NAME: ClassVar[str] = "{resource.python_name}"')
     lines.append(f'    SERVICE: ClassVar[str] = "{service}"')
     lines.append(f'    SCOPE_PARAM: ClassVar[str] = "organization_id"')
-    lines.append(f'    CANONICAL_KEY: ClassVar[str] = "{canonical_key}"')
+    if canonical_key:
+        lines.append(f'    CANONICAL_KEY: ClassVar[str] = "{canonical_key}"')
+    else:
+        lines.append(f'    CANONICAL_KEY: ClassVar[Optional[str]] = None')
     lines.append(f'    SYSTEM_KEY: ClassVar[str] = "id"')
     lines.append(f'    SUPPORTS_DELETE: ClassVar[bool] = True')
 
@@ -393,7 +431,7 @@ def _generate_user_model(resource: ResourceSchema, service: str) -> str:
         type_str = f.python_type
         desc_meta = ''
         if f.description:
-            desc = f.description.replace('"', '\\"')
+            desc = _sanitize_description(f.description)
             desc_meta = f' = field(metadata={{"description": "{desc}"}})'
         lines.append(f'    {f.name}: {type_str}{desc_meta}')
 
@@ -406,7 +444,7 @@ def _generate_user_model(resource: ResourceSchema, service: str) -> str:
             default_val = repr(f.default)
 
         if f.description:
-            desc = f.description.replace('"', '\\"')
+            desc = _sanitize_description(f.description)
             lines.append(
                 f'    {f.name}: {type_str} = field('
                 f'default={default_val}, '
@@ -419,6 +457,33 @@ def _generate_user_model(resource: ResourceSchema, service: str) -> str:
     return '\n'.join(lines)
 
 
+def _extract_api_path(
+    resource: ResourceSchema,
+    service: str,
+    version: str,
+) -> Optional[str]:
+    """Extract the relative API path from the resource's list endpoint.
+
+    Strips the service version prefix (e.g. /api/gateway/v1) to produce
+    a relative path like /organizations/.
+
+    Args:
+        resource: Parsed resource schema with list_path.
+        service: Service name (e.g., 'gateway').
+        version: API version (e.g., 'v1').
+
+    Returns:
+        Relative path string, or None if no list endpoint found.
+    """
+    if not resource.list_path:
+        return None
+
+    prefix = f'/api/{service}/{version}'
+    if resource.list_path.startswith(prefix):
+        return resource.list_path[len(prefix):]
+    return resource.list_path
+
+
 def _generate_api_class(
     resource: ResourceSchema,
     service: str,
@@ -426,7 +491,10 @@ def _generate_api_class(
 ) -> str:
     """Generate API dataclass and Transform mixin source code.
 
-    API dataclasses contain all fields (including readOnly).
+    API dataclasses contain all fields (including readOnly) and an
+    API_PATH ClassVar that holds the endpoint path relative to the
+    service version prefix.
+
     Transform mixins provide the field mapping between User and API formats.
 
     Args:
@@ -439,12 +507,14 @@ def _generate_api_class(
     """
     version_normalized = version.lstrip('v').replace('.', '_')
     imports = _build_imports(resource.fields)
+    api_path = _extract_api_path(resource, service, version)
 
     lines = [
         f'"""API dataclass and transform mixin for {resource.name} '
         f'({service}/{version})."""',
         '',
         'from dataclasses import dataclass, field',
+        'from typing import ClassVar',
         imports,
         '',
         '',
@@ -454,6 +524,11 @@ def _generate_api_class(
     lines.append('@dataclass')
     lines.append(f'class {api_class_name}:')
     lines.append(f'    """API (Device) dataclass for {resource.name}."""')
+    lines.append('')
+    if api_path:
+        lines.append(f"    API_PATH: ClassVar[str] = '{api_path}'")
+    else:
+        lines.append(f"    API_PATH: ClassVar[None] = None")
     lines.append('')
 
     required_fields = [f for f in resource.fields if f.required]

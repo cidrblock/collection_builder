@@ -70,7 +70,12 @@ class SpecLoader:
         """
         routes = []
         for api_path, path_item in self.paths.items():
-            full_path = self.prefix + api_path if self.prefix else api_path
+            if self.prefix and api_path.startswith(self.prefix):
+                full_path = api_path
+            elif self.prefix:
+                full_path = self.prefix + api_path
+            else:
+                full_path = api_path
             flask_pattern = re.sub(r'\{(\w+)\}', r'<\1>', full_path)
 
             methods = [
